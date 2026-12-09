@@ -5,11 +5,15 @@
 """
 import sys
 import os
+import logging
 
 # 将 scripts 目录加入 sys.path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts'))
 
 from wechat_controller import WeChatController
+
+# 输出控制器日志，失败时可看到“UI 现场信息”诊断内容
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 
 if sys.platform == 'win32':
     sys.stdout.reconfigure(encoding='utf-8')
@@ -29,14 +33,20 @@ def main():
         return False
     print(f"✅ 成功: 窗口名称='{wx.Name}', 类名='{wx.ClassName}', 进程ID={wx.ProcessId}")
 
+    # 窗口类名异常（如 Qt51514QWindowIcon）说明微信未向 UI 自动化暴露控件树，后续检测必然失败
+    hint = controller._ui_tree_hint(wx)
+    if hint:
+        print(f"❌ 失败: {hint}")
+        return False
+
     # 2. 验证搜索框跨版本激活与定位（兼容小微灰度/GroupControl/EditControl）
     print("\n[测试 2] 搜索框激活与定位...")
     search_box = controller._activate_search_box(wx)
-    if search_box and search_box.Exists(0, 0):
+    if search_box:
         print(f"✅ 成功: 找到并激活搜索框, 控件类型='{search_box.ControlTypeName}', 类名='{search_box.ClassName}', 坐标={search_box.BoundingRectangle}")
         search_box.SendKeys('{Esc}')
     else:
-        print("❌ 失败: 未能激活或找到微信搜索框")
+        print("❌ 失败: 未能激活或找到微信搜索框（上方日志含 UI 现场信息）")
         return False
 
     # 3. 验证会话项识别能力

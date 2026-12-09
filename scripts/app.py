@@ -10,6 +10,9 @@ import sys
 import subprocess
 import atexit
 from message_queue import MessageQueue
+import uiautomation as auto
+from wechat_controller import WeChatController
+from selfcheck import startup_selfcheck
 
 def get_project_root():
     """获取项目根目录绝对路径"""
@@ -196,18 +199,35 @@ def send_message():
 @app.route('/status', methods=['GET'])
 def get_status():
     """
-    获取服务状态
+    获取服务状态，并如实反馈微信现在能不能发送（不要求 token，供上游出口探测）。
+
+    微信不可发送（已退出登录、控件树未暴露、连续发送失败等）时返回 HTTP 503，
+    上游（jiu-next）据此暂停推送并告警；恢复后最多 30 秒自动变回 200。
     
-    响应格式:
+    响应格式（200，微信可发送）:
     {
         "status": "running",
-        "queue_size": 5
+        "queue_size": 5,
+        "wechat_ready": true,
+        "wechat_state": "OK",
+        "wechat_message": "",
+        "consecutive_failures": 0,
+        "last_success_at": "2026-12-09 15:30:01",
+        "last_error": null,
+        "checked_at": "2026-12-09 15:30:20"
     }
+
+    响应格式（503，微信不可发送）：status 为 "degraded"，wechat_state 为原因码：
+    UI_TREE_NOT_EXPOSED / WECHAT_NOT_LOGGED_IN / WECHAT_WINDOW_NOT_FOUND /
+    WECHAT_WINDOW_ERROR / SEND_FAILING，wechat_message 为处理办法
     """
-    return jsonify({
-        'status': 'running',
-        'queue_size': message_queue.get_queue_size()
-    }), 200
+    health = message_queue.health.snapshot()
+    payload = {
+        'status': 'running' if health['wechat_ready'] else 'degraded',
+        'queue_size': message_queue.get_queue_size(),
+    }
+    payload.update(health)
+    return jsonify(payload), (200 if health['wechat_ready'] else 503)
 
 
 @app.route('/health', methods=['GET'])
@@ -216,6 +236,19 @@ def health_check():
     return jsonify({
         'status': 'healthy'
     }), 200
+
+
+def run_startup_selfcheck(logger):
+    """
+    启动自检：检查配置与微信状态并写日志，结果记入健康状态。
+    只告警、不阻止启动；自检本身出任何异常都不能让服务起不来。
+    """
+    try:
+        with auto.UIAutomationInitializerInThread():
+            controller = WeChatController(lock_mouse_during_send=False)
+            startup_selfcheck(config, controller, message_queue.health)
+    except Exception as e:
+        logger.error(f"启动自检异常（已跳过，服务照常启动）: {str(e)}", exc_info=True)
 
 
 def main():
@@ -237,6 +270,10 @@ def main():
     message_interval = config.get('message_interval', 1)
     lock_mouse = config.get('lock_mouse_during_send', False)
     message_queue = MessageQueue(message_interval=message_interval, lock_mouse_during_send=lock_mouse)
+
+    # 启动自检：先于队列线程执行，避免和发送线程同时操作微信界面
+    run_startup_selfcheck(logger)
+
     message_queue.start()
     logger.info("消息队列已启动")
     

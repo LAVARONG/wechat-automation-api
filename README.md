@@ -210,6 +210,38 @@ GET  http://127.0.0.1:8808/status
 GET  http://127.0.0.1:8808/health
 ```
 
+### 启动自检与微信状态
+
+`python scripts/app.py` 启动时先做一次自检并写入日志，服务运行中**每 30 秒（发送队列空闲时）**再复查一次。自检只读，不点击、不发消息：
+
+```text
+========== 启动自检 ==========
+[通过] token 已设置
+[通过] 讲述人标记 RunningState 为 1
+[问题] 微信不可发送 [WECHAT_NOT_LOGGED_IN]: 微信窗口 '…' 里没有导航栏、会话列表和搜索框，微信可能已退出登录或被踢下线，请在服务器上重新扫码登录。
+自检发现 1 个问题（见上），服务仍会启动
+微信恢复前 GET /status 返回 503，上游据此暂停推送并告警；恢复后最多 30 秒自动解除，无需重启服务
+==============================
+```
+
+- **讲述人标记**：注册表 `RunningState` 不是 1 时自动写成 1。微信 4.x 只在启动那一刻读它，写入后**已在运行的微信需要完全退出再启动**才生效。
+- **微信可发送**：微信主界面里能找到导航栏、会话列表或搜索框。退出登录/被踢下线后只剩登录窗口，控件树未暴露时只剩一个空壳窗口，这两种情况都判为不可发送。
+- 发现问题只告警，不阻止服务启动。
+
+`GET /status` 如实回答"微信现在能不能发"（不要求 token）：
+
+| 微信状态 | HTTP 状态码 | `status` | `wechat_state` |
+| --- | --- | --- | --- |
+| 可发送 | 200 | `running` | `OK` |
+| 控件树未暴露 | 503 | `degraded` | `UI_TREE_NOT_EXPOSED` |
+| 已退出登录 / 被踢下线 | 503 | `degraded` | `WECHAT_NOT_LOGGED_IN` |
+| 找不到微信窗口 | 503 | `degraded` | `WECHAT_WINDOW_NOT_FOUND` / `WECHAT_WINDOW_ERROR` |
+| 连续 3 次发送失败（找不到窗口、搜索框或聊天输入框） | 503 | `degraded` | `SEND_FAILING` |
+
+503 时 `wechat_message` 给出处理办法；`/health` 仍恒为 200（只表示进程活着）。"找不到联系人"这类只影响单条消息的失败不计入，免得一个写错的群名让所有群停推。`SEND_FAILING` 保持 5 分钟后放行一次试探，再失败立即重新判为不可用。
+
+注意：HTTP 入队成功（`success=true`）仍只表示"已受理"。微信刚掉线的 30 秒内入队的消息可能发不出去。
+
 ### HTTP 发送文本
 
 ```powershell
@@ -268,12 +300,16 @@ wechat-automation-api/
 │   ├── skill_cli.py            # Agent Skill / CLI 同步发送入口
 │   ├── wechat_controller.py    # 微信窗口查找、联系人搜索、文本/图片发送逻辑
 │   ├── app.py                  # Flask HTTP API 服务入口
-│   ├── message_queue.py        # HTTP 模式消息队列
+│   ├── message_queue.py        # HTTP 模式消息队列（空闲时定时自检）
+│   ├── selfcheck.py            # 启动自检、微信健康状态（/status 的数据来源）
 │   └── monitor.py              # 微信状态监控脚本
 ├── examples/
 │   └── wx.py                   # uiautomation 最小验证示例
 ├── test/
-│   └── test_api.py             # HTTP API 测试脚本
+│   ├── test_api.py             # HTTP API 测试脚本
+│   ├── test_wx4_compatibility.py  # 微信 UI 兼容性只读检测
+│   ├── test_selfcheck.py       # 自检与健康状态逻辑测试（不需要微信）
+│   └── diagnose_wechat_ui.py   # 现场诊断脚本，输出日志文件供分析
 ├── docs/
 │   └── changelog.md            # 更新日志
 ├── SKILL.md                    # Agent Skill 使用说明
@@ -325,9 +361,42 @@ HTTP API 模式：
 
 确认微信 PC 客户端已启动并登录。程序会尝试通过微信默认快捷键 `Ctrl+Alt+W` 唤醒窗口；如果仍失败，请检查微信快捷键设置、窗口标题和系统 UI 自动化能力。
 
+### 微信退出登录（每隔几天要重新扫码）怎么及时发现
+
+微信退出登录或被踢下线后，登录窗口仍在、HTTP 入队照样返回成功，旧版本无从发现。现在有三条途径：
+
+1. `GET /status` 在最多约 30 秒内变为 503（`wechat_state` 为 `WECHAT_NOT_LOGGED_IN`），上游据此暂停推送并告警；
+2. `monitor_interval > 0` 时，掉线监控通过 WPush 通知；
+3. 日志出现 `微信自检未通过 [WECHAT_NOT_LOGGED_IN]`。
+
+处理：在服务器上重新扫码登录即可，**不用重启服务**，最多约 30 秒恢复。已在 HTTP 返回「已加入队列」但自检发现问题前发出的消息，仍可能丢失（入队成功不等于已送达）。
+
 ### 精简版或 Ghost 系统无法识别元素
 
 按“系统辅助功能启用”章节操作一次：Win 键打开开始菜单，搜索并开启“讲述人”，开启后可立即关闭。这可以激活底层 UI 自动化接口。
+
+### 微信 UI 控件树未暴露（提示未找到微信搜索框或聊天输入框，但微信界面看起来正常）
+
+微信 4.x 在未启用辅助功能时，只会向 UI 自动化暴露一个类名为 `Qt51514QWindowIcon` 的外壳窗口，搜索框、会话列表、聊天输入框等 `mmui::` 控件全部查找不到，表现与“微信版本不兼容”完全一样（此时按 `Ctrl+F` 仍能弹出搜索界面，但程序读不到它）。新版日志和错误信息会提示：`微信主窗口类名为 'Qt51514QWindowIcon'（正常应为 mmui::MainWindow）…`。
+
+处理方法（已在微信 4.1.6.46、Windows 10 远程桌面服务器上验证：只执行下面的注册表命令、不运行讲述人，重启微信后控件树即恢复；其他版本和账号以实测为准）：
+
+1. 完全退出微信：右键托盘图标 → 退出微信（不是关闭窗口），并在任务管理器确认没有 `Weixin.exe`、`WeChatAppEx.exe` 残留。
+2. 用运行微信的同一个 Windows 账户执行下面的命令写入讲述人运行标记（该键在 `HKCU` 下，按账户区分）。也可以改为开启“讲述人”，但远程桌面里 `Win+Ctrl+Enter` 可能被本地电脑拦截，建议从开始菜单打开：
+
+```powershell
+reg add "HKCU\Software\Microsoft\Narrator\NoRoam" /v RunningState /t REG_DWORD /d 1 /f
+```
+
+3. 重新启动微信并登录。请先写入标记再启动微信，写入后再启动的微信才可靠生效；之后可用 `reg query "HKCU\Software\Microsoft\Narrator\NoRoam" /v RunningState` 确认值仍为 1。
+
+如果类名正常（`mmui::MainWindow`）但仍找不到搜索框，说明该微信版本的控件结构与代码预期不同。请在出问题的机器上运行诊断脚本，把生成的日志文件交给开发者分析：
+
+```powershell
+python test\diagnose_wechat_ui.py
+```
+
+脚本不会发送任何消息，详见 `test/README.md`。
 
 ### 关闭远程桌面后无法操作微信
 
@@ -349,7 +418,7 @@ HTTP API 模式：
 
 - `WECHAT_WINDOW_NOT_FOUND`：未找到微信窗口。确认微信 PC 已启动并登录；精简版或 Ghost 系统可开启一次“讲述人”激活辅助功能。
 - `CONTACT_NOT_FOUND`：未找到联系人或群组。确认名称与微信备注、联系人名或群名完全一致。
-- `SEARCH_BOX_NOT_FOUND`：未找到微信搜索框。可能是微信 UI 变化、窗口未加载完成或系统 UI 自动化不可用。
+- `SEARCH_BOX_NOT_FOUND`：未找到微信搜索框。可能是微信 UI 变化、窗口未加载完成或系统 UI 自动化不可用；若提示中出现窗口类名异常，见“微信 UI 控件树未暴露”。
 - `CHAT_INPUT_NOT_FOUND`：未找到聊天输入框。可能未进入目标会话或微信 UI 结构变化。
 - `CLIPBOARD_TEXT_FAILED`：文本写入剪贴板失败。检查系统剪贴板、`pyperclip` 或远程桌面会话状态。
 - `IMAGE_DOWNLOAD_FAILED` / `IMAGE_URL_NOT_IMAGE`：图片 URL 下载失败或返回内容不是图片。

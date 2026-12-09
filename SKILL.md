@@ -77,7 +77,7 @@ JSON 输出字段包含 `success`、`code`、`message`、`to`、`action`。`succ
 本 Skill 有两种执行模式，默认会**自动选择**：
 
 - **同步 CLI 模式**（默认，且后台 API 未运行时）：直接操作微信窗体发送，命令返回的 `success` 即为**真实发送结果**。失败会给出 `CONTACT_NOT_FOUND`、`WECHAT_WINDOW_NOT_FOUND` 等具体 `code`。需要确切知道"是否真的发出去了"时用这个模式。
-- **API 队列模式**（后台 `app.py` / `run.bat` 已在运行，且 `config.json` 配好 `token` 时自动启用）：把消息提交到后台 HTTP 队列，由后台串行异步发送，多个请求不会互相抢占微信窗体。**注意：此模式下 `success=true` 仅表示"消息已入队受理"，并不代表已成功送达**；真实发送结果需查询后台 `GET /status` 或服务端日志 `wechat_automation.log`。
+- **API 队列模式**（后台 `app.py` / `run.bat` 已在运行，且 `config.json` 配好 `token` 时自动启用）：把消息提交到后台 HTTP 队列，由后台串行异步发送，多个请求不会互相抢占微信窗体。**注意：此模式下 `success=true` 仅表示"消息已入队受理"，并不代表已成功送达**；逐条真实发送结果请查服务端日志 `wechat_automation.log`；`GET /status` 只反映微信当前能否发送（`wechat_ready`，返回 503 即不可用，如已退出登录、控件树未暴露），不是逐条送达结果。
 
 可用以下参数显式指定模式（不加则自动判定）：
 
@@ -122,7 +122,7 @@ CLI 会尽量给出明确失败原因，常见 `code` 包括：
 
 - `WECHAT_WINDOW_NOT_FOUND`：未找到微信窗口。请确认微信 PC 已启动并登录；精简版或 Ghost 系统可按“系统辅助功能启用”处理。
 - `CONTACT_NOT_FOUND`：未找到联系人或群组。请确认 `--to` 与微信备注、联系人名或群名完全一致。
-- `SEARCH_BOX_NOT_FOUND`：未找到微信搜索框。可能是微信 UI 结构变化、窗口未加载完成或系统 UI 自动化不可用。
+- `SEARCH_BOX_NOT_FOUND`：未找到微信搜索框。可能是微信 UI 结构变化、窗口未加载完成或系统 UI 自动化不可用；若 `message` 提示微信主窗口类名异常（如 `Qt51514QWindowIcon`），说明微信未向 UI 自动化暴露控件树，请把提示原样反馈给用户，由用户按 README「微信 UI 控件树未暴露」处理。
 - `CHAT_INPUT_NOT_FOUND`：未找到聊天输入框。可能未成功进入目标会话，或微信 UI 结构变化。
 - `CLIPBOARD_TEXT_FAILED`：文本写入剪贴板失败。请检查系统剪贴板、`pyperclip` 或远程桌面会话状态。
 - `IMAGE_DOWNLOAD_FAILED` / `IMAGE_URL_NOT_IMAGE`：图片 URL 下载失败或返回内容不是图片。

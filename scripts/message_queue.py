@@ -12,6 +12,7 @@ import time
 import logging
 import uiautomation as auto
 from wechat_controller import WeChatController
+from selfcheck import WechatHealth, SELFCHECK_INTERVAL, run_selfcheck
 
 # 配置日志
 logger = logging.getLogger(__name__)
@@ -37,6 +38,8 @@ class MessageQueue:
         self._cond = threading.Condition()
         # 标记 worker 是否正在处理某条消息（取出后到发送完成之间为 True）
         self._processing = False
+        # 微信健康状态：汇总发送结果与定时自检，供 GET /status 如实回答"微信现在能不能发"
+        self.health = WechatHealth()
 
     def start(self):
         """启动消息队列处理线程"""
@@ -157,9 +160,11 @@ class MessageQueue:
             search_result = controller.search_contact_result(contact)
             if not search_result.success:
                 logger.error(f"搜索联系人失败: 接收者={contact}, code={search_result.code}")
+                self.health.record_send(False, search_result.code)
                 return False, False
 
         send_result = send_func(content)
+        self.health.record_send(send_result.success, send_result.code)
         if send_result.success:
             logger.info(f"消息发送成功: 接收者={contact}, action={action}")
             return True, True
@@ -182,18 +187,28 @@ class MessageQueue:
 
             last_contact = None     # 上一条处理的联系人（用于粘连排序）
             session_contact = None  # 当前会话已确认停留的联系人（用于跳过搜索）
+            next_selfcheck = time.time() + SELFCHECK_INTERVAL  # 下次空闲自检的时间
 
             while self.running:
-                # 取出下一条待发送消息（队列为空时阻塞等待，最多 1 秒以便检查退出标志）
+                # 取出下一条待发送消息（队列为空时阻塞等待，最多 1 秒以便检查退出标志；
+                # 空闲到了自检时间则取不到消息，转去自检）
                 with self._cond:
-                    while self.running and not self._pending:
+                    while self.running and not self._pending and time.time() < next_selfcheck:
                         self._cond.wait(timeout=1)
                     if not self.running:
                         break
-                    if not self._pending:
-                        continue
-                    message_item = self._select_next_locked(last_contact)
-                    self._processing = True
+                    message_item = self._select_next_locked(last_contact) if self._pending else None
+                    if message_item is not None:
+                        self._processing = True
+
+                if message_item is None:
+                    # 空闲自检：与发送在同一线程执行，不会和发送争抢微信窗口
+                    try:
+                        run_selfcheck(wechat_controller, self.health)
+                    except Exception as e:
+                        logger.error(f"定时自检异常: {str(e)}", exc_info=True)
+                    next_selfcheck = time.time() + SELFCHECK_INTERVAL
+                    continue
 
                 try:
                     contact = message_item['to']

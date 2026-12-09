@@ -336,8 +336,15 @@ class WeChatController:
             logger.debug(f"定位微信主窗口异常: {e}")
             return None
 
-    def _get_wechat_window_result(self):
-        """获取微信窗口对象"""
+    def _get_wechat_window_result(self, quiet=False):
+        """
+        获取微信窗口对象。
+
+        Args:
+            quiet: True 时失败只记 debug 日志（周期自检用，微信长时间掉线也不刷屏）
+        """
+        log_info = logger.debug if quiet else logger.info
+        log_error = logger.debug if quiet else logger.error
         try:
             # 确保当前执行线程已关联交互式 default 桌面
             _attach_to_default_desktop()
@@ -348,28 +355,105 @@ class WeChatController:
                 return self._ok("已找到微信窗口"), wx
             
             # 第一次找不到，尝试用快捷键唤醒微信窗口（Ctrl+Alt+W 是微信的默认快捷键）
-            logger.info("未找到微信窗口，尝试使用快捷键 Ctrl+Alt+W 唤醒微信...")
+            log_info("未找到微信窗口，尝试使用快捷键 Ctrl+Alt+W 唤醒微信...")
             auto.SendKeys('{Ctrl}{Alt}w', waitTime=0.1)
             time.sleep(1.0)  # 等待窗口显示
             
             # 第二次尝试查找微信窗口
             wx = self._find_main_window()
             if wx and wx.Exists(0, 0):
-                logger.info("成功通过快捷键唤醒微信窗口")
+                log_info("成功通过快捷键唤醒微信窗口")
                 return self._ok("已唤醒并找到微信窗口"), wx
             else:
                 message = "未找到微信窗口，请确认微信 PC 客户端已启动并登录；如使用精简版或 Ghost 系统，请先开启一次 Windows“讲述人”以激活辅助功能。"
-                logger.error(message)
+                log_error(message)
                 return self._fail("WECHAT_WINDOW_NOT_FOUND", message), None
         except Exception as e:
             message = f"获取微信窗口异常: {str(e)}"
-            logger.error(message)
+            log_error(message)
             return self._fail("WECHAT_WINDOW_ERROR", message), None
 
+    @staticmethod
+    def _find_search_ctrl(wx):
+        """
+        按优先级探测微信搜索框相关控件：
+        EditControl(Name='搜索') → EditControl(mmui::XValidatorTextEdit) → GroupControl(Name='搜索') → Control(Name='搜索')。
+
+        Returns:
+            第一个存在的控件；都不存在时返回最后一个探测对象（Exists 为 False）
+        """
+        search_ctrl = wx.EditControl(Name='搜索', searchDepth=25)
+        if not search_ctrl.Exists(0, 0):
+            search_ctrl = wx.EditControl(ClassName='mmui::XValidatorTextEdit', searchDepth=25)
+        if not search_ctrl.Exists(0, 0):
+            search_ctrl = wx.GroupControl(Name='搜索', searchDepth=25)
+        if not search_ctrl.Exists(0, 0):
+            search_ctrl = wx.Control(Name='搜索', searchDepth=25)
+        return search_ctrl
+
+    def _classify_window(self, wx):
+        """
+        判断找到的微信窗口是否真的能用来发消息（只读，不点击、不发快捷键）。
+
+        _find_main_window 的兜底策略（Name='微信'）会把登录窗口、未暴露控件树的 Qt 外壳窗口也当成
+        主窗口，所以"找到窗口"不等于"能发"。微信 4.x 主界面必有导航栏 main_tabbar、会话列表
+        session_list、搜索框三者之一；登录窗口和外壳窗口一个都没有。
+
+        Returns:
+            SendResult: success=True 表示可发送；否则 code 为
+                UI_TREE_NOT_EXPOSED（控件树未暴露）/ WECHAT_NOT_LOGGED_IN（未登录或已退出登录）/ WECHAT_WINDOW_ERROR
+        """
+        try:
+            if wx.ClassName == 'WeChatMainWndForPC':
+                return self._ok("微信 3.x 主窗口可用")
+            if (wx.ToolBarControl(AutomationId='main_tabbar', searchDepth=25).Exists(0, 0)
+                    or wx.ListControl(AutomationId='session_list', searchDepth=25).Exists(0, 0)
+                    or self._find_search_ctrl(wx).Exists(0, 0)):
+                return self._ok("微信主界面可用")
+            # 最小化时控件树可能不完整，无法判断；发送前会先还原窗口，发送失败由 WechatHealth 兜底
+            if getattr(wx, 'IsMinimize', lambda: False)():
+                return self._ok("微信窗口已最小化，发送时会自动还原")
+
+            class_name = wx.ClassName
+            if class_name.startswith('Qt'):
+                return self._fail("UI_TREE_NOT_EXPOSED", self._ui_tree_hint(wx))
+            return self._fail(
+                "WECHAT_NOT_LOGGED_IN",
+                f"微信窗口 {class_name!r} 里没有导航栏、会话列表和搜索框，微信可能已退出登录或被踢下线，"
+                "请在服务器上重新扫码登录。")
+        except Exception as e:
+            return self._fail("WECHAT_WINDOW_ERROR", f"检查微信窗口状态异常: {e}")
+
+    def check_ready(self):
+        """
+        只读自检：微信窗口是否存在，且界面上真的能发消息（已登录、控件树可见）。
+
+        不切换窗口、不点击；仅窗口隐藏到托盘时才发 Ctrl+Alt+W 唤醒（与发送流程一致），
+        可以安全地周期性调用。调用线程需已初始化 UIA 的 COM（UIAutomationInitializerInThread）。
+
+        Returns:
+            SendResult: success=True 表示可发送；否则 code/message 说明原因与处理办法
+        """
+        result, wx = self._get_wechat_window_result(quiet=True)
+        if not result.success:
+            return result
+        return self._classify_window(wx)
+
     def _get_wechat_window(self):
-        """获取微信窗口对象，保留给旧调用方使用。"""
+        """
+        获取微信窗口对象，保留给旧调用方（monitor.py 掉线监控）使用。
+
+        窗口还必须真的能发消息才返回：登录窗口、未暴露控件树的外壳窗口视为不可用，
+        掉线监控才能发现"微信已退出登录"，而不是被兜底策略匹配到的"微信"窗口蒙混过去。
+        """
         result, wx = self._get_wechat_window_result()
-        return wx if result.success else None
+        if not result.success:
+            return None
+        classified = self._classify_window(wx)
+        if not classified.success:
+            logger.warning(f"微信窗口存在但不可用 [{classified.code}]: {classified.message}")
+            return None
+        return wx
     
     def _is_session_selected(self, session_item):
         """
@@ -472,13 +556,15 @@ class WeChatController:
         1. 优先使用全局通用快捷键 Ctrl+F（微信 4.x / 3.x 全版本支持）。
            在微信 4.x 中，即使左侧有“小微AI”按钮或未聚焦态为 GroupControl，Ctrl+F 会瞬间
            实例化并聚焦真实的 EditControl (mmui::XValidatorTextEdit)，彻底杜绝鼠标坐标误触。
+           仅当微信确为前台窗口时才发送快捷键，且焦点控件必须属于微信进程。
         2. 若快捷键未捕获，采用多态控件探测并模拟点击：
            - EditControl(Name='搜索') (微信 3.x 或已聚焦态)
            - EditControl(ClassName='mmui::XValidatorTextEdit')
            - GroupControl(Name='搜索') (微信 4.x 未聚焦常态容器 mmui::XHBoxView)
            - Control(Name='搜索') (兜底)
-           点击后再次捕获 EditControl。
+           点击前确认该位置最上层属于微信（防止被其他窗口遮挡时误点），点击后再次捕获 EditControl。
         3. 清空搜索框内容（Ctrl+A + Backspace），确保无历史残留。
+        4. 全部失败时记录 UI 现场信息，并关闭可能已被 Ctrl+F 打开的搜索浮层。
         
         Returns:
             EditControl 或 None
@@ -490,26 +576,27 @@ class WeChatController:
 
             search_edit = None
 
-            # 方法1: 尝试通用快捷键 Ctrl+F
-            auto.SendKeys('{Ctrl}f')
-            time.sleep(0.3)
-            focused = auto.GetFocusedControl()
-            if focused and focused.ControlTypeName == 'EditControl' and (
-                focused.Name == '搜索' or 'Edit' in focused.ClassName or 'Validator' in focused.ClassName
-            ):
-                search_edit = focused
+            # 方法1: 尝试通用快捷键 Ctrl+F。
+            # SetActive 可能被 Windows 前台锁拒绝（返回 False），此时快捷键会发给其他应用，
+            # 所以仅在微信确为前台时发送，否则交给方法2（点击控件会同时激活窗口）
+            if self._wechat_is_foreground(wx):
+                auto.SendKeys('{Ctrl}f')
+                time.sleep(0.3)
+                focused = auto.GetFocusedControl()
+                # 焦点必须在微信进程内，避免把其他应用里名为“搜索”的输入框误当成微信搜索框
+                if focused and focused.ProcessId == wx.ProcessId and focused.ControlTypeName == 'EditControl' and (
+                    focused.Name == '搜索' or 'Edit' in focused.ClassName or 'Validator' in focused.ClassName
+                ):
+                    search_edit = focused
+            else:
+                logger.warning("微信未成为前台窗口（SetActive 被系统拒绝），跳过 Ctrl+F，改用点击方式激活搜索框")
 
             # 方法2: 控件探测与点击兜底（兼容 4.x 小微灰度及无快捷键场景）
             if search_edit is None or not search_edit.Exists(0, 0):
-                search_ctrl = wx.EditControl(Name='搜索', searchDepth=25)
-                if not search_ctrl.Exists(0, 0):
-                    search_ctrl = wx.EditControl(ClassName='mmui::XValidatorTextEdit', searchDepth=25)
-                if not search_ctrl.Exists(0, 0):
-                    search_ctrl = wx.GroupControl(Name='搜索', searchDepth=25)
-                if not search_ctrl.Exists(0, 0):
-                    search_ctrl = wx.Control(Name='搜索', searchDepth=25)
+                search_ctrl = self._find_search_ctrl(wx)
 
-                if search_ctrl.Exists(0, 0):
+                # 点击前确认该位置最上层是微信，避免微信被其他窗口遮挡时点到别的应用
+                if search_ctrl.Exists(0, 0) and self._is_wechat_on_top(search_ctrl, wx):
                     self._safe_click(search_ctrl)
                     time.sleep(0.3)
                     # 点击激活后再次查找真实编辑框
@@ -517,7 +604,9 @@ class WeChatController:
                     if not search_edit.Exists(0, 0):
                         search_edit = wx.EditControl(Name='搜索', searchDepth=25)
                     if not search_edit.Exists(0, 0):
-                        search_edit = auto.GetFocusedControl()
+                        # 兜底取当前焦点，同样限定在微信进程内，避免清空其他应用的输入框
+                        focused = auto.GetFocusedControl()
+                        search_edit = focused if focused and focused.ProcessId == wx.ProcessId else None
 
             if search_edit and search_edit.Exists(0, 0):
                 # 全选并清空搜索框内原有残留文本
@@ -525,10 +614,126 @@ class WeChatController:
                 time.sleep(0.1)
                 return search_edit
 
+            logger.warning(f"激活微信搜索框失败，UI 现场信息:\n{self._diagnose_wechat_ui(wx)}")
+            # 关闭可能已被 Ctrl+F 打开的搜索浮层，避免微信停留在搜索态；非微信前台时不发送 Esc
+            if self._wechat_is_foreground(wx):
+                auto.SendKeys('{Esc}')
             return None
         except Exception as e:
-            logger.warning(f"激活微信搜索框异常: {e}")
+            logger.warning(f"激活微信搜索框异常: {e}", exc_info=True)
             return None
+
+    @staticmethod
+    def _wechat_is_foreground(wx) -> bool:
+        """
+        判断当前前台窗口是否属于微信进程。
+
+        Args:
+            wx: 微信主窗口控件
+
+        Returns:
+            bool: 前台窗口属于微信进程返回 True；无法判断时返回 False（按“不安全”处理）
+        """
+        try:
+            foreground = auto.GetForegroundControl()
+            return foreground is not None and foreground.ProcessId == wx.ProcessId
+        except Exception:
+            return False
+
+    def _is_wechat_on_top(self, ctrl, wx) -> bool:
+        """
+        判断控件中心点处最上层的界面元素是否属于微信进程。
+
+        微信被其他窗口遮挡且未能置前台时，物理点击会落在别的应用上，此时应放弃点击。
+
+        Args:
+            ctrl: 准备点击的控件
+            wx: 微信主窗口控件
+
+        Returns:
+            bool: 属于微信返回 True；被其他进程遮挡或无法判断返回 False
+        """
+        try:
+            rect = ctrl.BoundingRectangle
+            top = auto.ControlFromPoint(rect.xcenter(), rect.ycenter())
+            if top is not None and top.ProcessId == wx.ProcessId:
+                return True
+            logger.warning(f"搜索框位置 ({rect.xcenter()},{rect.ycenter()}) 的最上层元素不属于微信，"
+                           f"可能被其他窗口遮挡，放弃点击: {self._describe_control(top)}")
+        except Exception as e:
+            logger.warning(f"判断点击位置是否属于微信失败，放弃点击: {e}")
+        return False
+
+    @staticmethod
+    def _describe_control(ctrl) -> str:
+        """将控件格式化为单行描述，仅用于排查日志，读取失败时返回错误说明而不抛异常"""
+        if ctrl is None:
+            return "None"
+        try:
+            rect = ctrl.BoundingRectangle
+            return (f"{ctrl.ControlTypeName} cls={ctrl.ClassName!r} name={ctrl.Name!r} "
+                    f"aid={ctrl.AutomationId!r} pid={ctrl.ProcessId} "
+                    f"rect=({rect.left},{rect.top},{rect.right},{rect.bottom})")
+        except Exception as e:
+            return f"<读取控件信息失败: {e}>"
+
+    def _diagnose_wechat_ui(self, wx) -> str:
+        """
+        收集微信 UI 自动化现场信息，用于区分“微信未暴露控件树”与“控件结构/名称变化”。
+
+        shortcut: 仅统计前 8 层、最多 400 个节点，失败路径上只求快速；
+        需要完整控件树时运行 test/test_wx4_compatibility.py。
+
+        Args:
+            wx: 微信主窗口控件
+
+        Returns:
+            str: 多行诊断文本
+        """
+        lines = [f"  主窗口: {self._describe_control(wx)}"]
+        try:
+            total = 0
+            mmui_count = 0
+            stack = [(wx, 0)]
+            while stack and total < 400:
+                node, depth = stack.pop()
+                if depth >= 8:
+                    continue
+                for child in node.GetChildren():
+                    total += 1
+                    if child.ClassName.startswith('mmui::'):
+                        mmui_count += 1
+                    stack.append((child, depth + 1))
+            lines.append(f"  控件树: 前 8 层统计到 {total} 个节点，其中 mmui:: 类节点 {mmui_count} 个")
+            lines.append(f"  焦点控件: {self._describe_control(auto.GetFocusedControl())}")
+            lines.append(f"  前台窗口: {self._describe_control(auto.GetForegroundControl())}")
+        except Exception as e:
+            lines.append(f"  诊断过程异常: {e}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _ui_tree_hint(wx) -> str:
+        """
+        判断微信是否未向 UI 自动化暴露控件树，并返回面向用户的处理提示。
+
+        微信 4.x 在未启用无障碍时，只向 UI 自动化暴露一个类名为 Qt51514QWindowIcon 的外壳窗口，
+        搜索框、会话列表、聊天输入框等 mmui:: 控件全部查找不到，表现与“版本不兼容”完全一样。
+
+        Args:
+            wx: 微信主窗口控件
+
+        Returns:
+            str: 窗口类名异常时返回提示文案；类名正常或读取失败时返回空串
+        """
+        try:
+            if wx.ClassName in ('mmui::MainWindow', 'WeChatMainWndForPC'):
+                return ""
+            return (f"微信主窗口类名为 {wx.ClassName!r}（正常应为 mmui::MainWindow），"
+                    "说明微信未向 UI 自动化暴露控件树。请先开启「讲述人」，"
+                    "或将注册表 HKCU\\Software\\Microsoft\\Narrator\\NoRoam 的 RunningState 设为 1，"
+                    "然后完全退出并重新启动微信，详见 README「微信 UI 控件树未暴露」。")
+        except Exception:
+            return ""
     
     def _activate_from_session_list_result(self, contact_name):
         """
@@ -623,7 +828,8 @@ class WeChatController:
             # 激活搜索框（兼容小微灰度、GroupControl/EditControl 及全版本 Ctrl+F）
             search_box = self._activate_search_box(wx)
             if not search_box or not search_box.Exists(0, 0):
-                message = "未找到微信搜索框，可能是微信版本 UI 结构变化、窗口未完全加载或系统 UI 自动化不可用。"
+                message = ("未找到微信搜索框，可能是微信版本 UI 结构变化、窗口未完全加载或系统 UI 自动化不可用。"
+                           + self._ui_tree_hint(wx))
                 logger.error(message)
                 return self._fail("SEARCH_BOX_NOT_FOUND", message)
             
